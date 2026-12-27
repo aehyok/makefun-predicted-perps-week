@@ -1,4 +1,4 @@
-"""Offline sandbox: publish the existing receipt unchanged; never trade."""
+"""Sole sandbox entrypoint: copy receipt bytes unchanged, without keys or trading."""
 
 from __future__ import annotations
 

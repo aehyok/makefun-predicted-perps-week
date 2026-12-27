@@ -79,6 +79,6 @@ participation, but does not block otherwise-safe equity-driven risk reductions.
 There are no new placements outside the
 configured window; there is no automatic deadline liquidation/flatten.
 
-The root Python and TypeScript sandbox entrypoints only copy PREDICTED.json.
+The sole root sandbox entrypoint, main.py, only copies PREDICTED.json.
 No authenticated trading, funded execution or profitability backtest is part
 of the build's validation.

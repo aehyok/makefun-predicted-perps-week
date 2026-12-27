@@ -114,13 +114,13 @@ it prints actual latest-bar signals and checks historical-prefix exposure
 caps. It is not a returns backtest and does not call any predicted.gg endpoint.
 Authenticated order execution remains untested in this build by design.
 
-### Offline sandbox entrypoints
+### Offline sandbox entrypoint
 
-Root `main.py` and the unchanged `main.ts` do only one job: copy the existing
+Root `main.py` is the sole sandbox entrypoint. It only copies the existing
 `PREDICTED.json` byte for byte from `$MAKEFUN_BOT_DIR` (default `/bot`) to
-`$MAKEFUN_OUTPUT_DIR/PREDICTED.json` (default `/output/PREDICTED.json`). They
-create the output directory if necessary, require no keys, make no network
-requests and do not import the live strategy. Never alter the bound receipt.
+`$MAKEFUN_OUTPUT_DIR/PREDICTED.json` (default `/output/PREDICTED.json`). It
+creates the output directory if necessary, requires no keys, makes no network
+requests and does not import the live strategy. Never alter the bound receipt.
 
 Python copy verification:
 
