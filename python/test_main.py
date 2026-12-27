@@ -1,0 +1,446 @@
+"""Offline fixtures and mocked ledger tests: no credentials, network, or orders."""
+
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from decimal import Decimal
+import importlib.util
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("perps_strategy", Path(__file__).with_name("main.py"))
+assert spec is not None and spec.loader is not None
+m = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = m
+spec.loader.exec_module(m)
+
+BTC = "BTC-PERP.HYPERLIQUID"
+ETH = "ETH-PERP.HYPERLIQUID"
+SOL = "SOL-PERP.HYPERLIQUID"
+
+
+def instrument(symbol=BTC):
+    return {"symbol": symbol, "asset_class": "crypto", "instrument_type": "perp",
+            "multiplier": "1", "qty_increment": "0.00001", "min_qty": "0.00001",
+            "shortable": True, "tradable": True, "close_only": False}
+
+
+def bar_fixture(count=202):
+    now = (int(time.time() * 1000) // m.BAR_MS) * m.BAR_MS + 1234
+    rows = [{"t": now - 1234 - i * m.BAR_MS,
+             "T": now - 1234 - (i - 1) * m.BAR_MS - 1,
+             "s": "BTC", "i": "15m", "c": str(100 + 0.1 * math.sin(i))}
+            for i in range(count - 1, -1, -1)]
+    return rows, now
+
+
+class Indicators(unittest.TestCase):
+    def test_flat_and_insufficient(self):
+        self.assertIsNone(m.compute_signal([100] * 20))
+        signal = m.compute_signal([100] * 200)
+        self.assertEqual(signal.direction, 0)
+        self.assertEqual(m.target_notional(10000, signal), 0)
+
+    def test_long_and_short(self):
+        for direction in [1, -1]:
+            prices = [100 * math.exp(direction * i * 0.001 + 0.0002 * math.sin(i)) for i in range(200)]
+            signal = m.compute_signal(prices)
+            self.assertEqual(signal.direction, direction)
+            self.assertGreater(direction * m.target_notional(10000, signal), 0)
+
+    def test_sizing_decreases_as_vol_increases(self):
+        low = m.Signal(1, 1, 0.03, 0.01)
+        high = m.Signal(1, 1, 0.10, 0.01)
+        self.assertGreater(m.target_notional(10000, low), m.target_notional(10000, high))
+        self.assertLessEqual(abs(m.target_notional(10000, low)), 1200)
+        self.assertEqual(m.target_notional(10000, low, 0), 0)
+
+    def test_portfolio_cap(self):
+        targets = m.cap_targets({BTC: 1200, ETH: -1200, SOL: 1200}, 10000)
+        self.assertLessEqual(sum(abs(x) for x in targets.values()), 3000)
+        self.assertEqual(targets[ETH], -1000)
+
+    def test_bad_prices(self):
+        for value in [0, -1, float("nan"), float("inf")]:
+            with self.assertRaises(ValueError):
+                m.compute_signal([100] * 199 + [value])
+
+    def test_closed_sorted_deduplicated(self):
+        rows, now = bar_fixture()
+        bars = m.clean_candles(list(reversed(rows)) + [rows[-2]], now, "BTC")
+        self.assertEqual(len(bars), 200)
+        self.assertLess(bars[-1]["t"] + m.BAR_MS - 1, now)
+        self.assertNotEqual(bars[-1]["t"], rows[-1]["t"])
+
+    def test_bad_candles(self):
+        rows, now = bar_fixture()
+        for broken in [[], rows[:-5], rows[:100] + rows[101:], [{**r, "c": "nan"} for r in rows]]:
+            with self.assertRaises(ValueError):
+                m.clean_candles(broken, now, "BTC")
+        with self.assertRaises(ValueError):
+            m.clean_candles(rows, now, "ETH")
+
+    def test_perp_only(self):
+        self.assertTrue(m.is_perp(BTC))
+        for symbol in ["BTC-USD", "BTC", "ETH/USD", "BTC-PERP.OTHER", BTC + "\n"]:
+            self.assertFalse(m.is_perp(symbol))
+
+
+class Execution(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(os.environ.get("TMPDIR", str(Path.home() / ".hermes/cache/scratch")))
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch, prefix="perps-tests-")
+        self.store = m.StateStore(Path(self.tmp.name) / "state.json")
+        now = time.time()
+        self.store.data.update(race_start=now - 10800, race_end=now + 86400)
+        self.bot = m.Bot("https://api.predicted.gg", "", "abcdef12", [BTC], self.store)
+        self.posts = []
+        self.qty = "0"
+        self.equity = 10000.0
+        self.fills = []
+        self.open_orders = []
+        self.signal = m.Signal(0, 0, 0.02, 0)
+        self.bot.api = self.api
+        self.bot.market = lambda symbol, previous: (100.0, self.signal)
+        self.guard = patch.object(m, "fetch_json", side_effect=AssertionError("network is forbidden in unit tests"))
+        self.guard.start()
+        self.sink = io.StringIO()
+        self.redirect = redirect_stdout(self.sink)
+        self.redirect.__enter__()
+
+    def tearDown(self):
+        self.redirect.__exit__(None, None, None)
+        self.guard.stop()
+        self.store.lock.close()
+        self.tmp.cleanup()
+
+    def api(self, path, payload=None, **kwargs):
+        if payload is not None:
+            self.assertEqual(path, "/v1/orders")
+            self.posts.append(dict(payload))
+            return {"order": {"status": "accepted"}}
+        if path == "/v1/account":
+            return {"equity": str(self.equity), "agent_id": "offline-agent"}
+        if path == "/v1/positions":
+            return {"items": [] if Decimal(self.qty) == 0 else [
+                {"symbol": BTC, "qty": self.qty, "asset_class": "crypto", "instrument_type": "perp"}]}
+        if path.startswith("/v1/orders?status=open"):
+            return {"items": self.open_orders, "has_more": False}
+        if path.startswith("/v1/fills?"):
+            return {"items": self.fills, "has_more": False}
+        if path.startswith("/v1/instruments/"):
+            return instrument()
+        if path.startswith("/v1/orders?client_order_id="):
+            return {"items": [], "has_more": False}
+        raise AssertionError("unexpected mocked route")
+
+    def submit(self, delta: float, qty: float = 0.0, **kwargs):
+        return self.bot.submit(BTC, delta, qty, 100.0, instrument(), 10000.0, "trend", **kwargs)
+
+    def test_restart_ids_and_clock_rollback(self):
+        with patch.object(m.time, "time_ns", return_value=100):
+            first = self.store.next_id("abcdef12")
+        self.store.lock.close()
+        self.store = m.StateStore(Path(self.tmp.name) / "state.json")
+        with patch.object(m.time, "time_ns", return_value=50):
+            second = self.store.next_id("abcdef12")
+        self.assertNotEqual(first, second)
+        self.assertGreater(int(second.split(".")[-1]), int(first.split(".")[-1]))
+        self.assertRegex(second, r"^mf1\.abcdef12\.[0-9]+$")
+
+    def test_lock_excludes_second_process(self):
+        with self.assertRaises(BlockingIOError):
+            m.StateStore(Path(self.tmp.name) / "state.json")
+
+    def test_state_cannot_live_in_repo(self):
+        with self.assertRaises(ValueError):
+            m.StateStore(Path(__file__).with_name("forbidden-state.json"))
+
+    def test_spot_order_blocked(self):
+        bad = instrument("BTC-USD")
+        with self.assertRaises(ValueError):
+            self.bot.submit("BTC-USD", 100, 0, 100, bad, 10000, "trend")
+        self.assertEqual(self.posts, [])
+
+    def test_long_and_short_payloads(self):
+        self.submit(100)
+        self.assertEqual(self.posts[-1]["side"], "buy")
+        self.store.data.pop("pending")  # Simulate a terminal ledger reconciliation.
+        self.submit(-100)
+        self.assertEqual(self.posts[-1]["side"], "sell")
+        for body in self.posts:
+            self.assertEqual(body["asset_class"], "crypto")
+            self.assertEqual(body["symbol"], BTC)
+            self.assertRegex(body["client_order_id"], r"^mf1\.abcdef12\.[0-9]+$")
+            self.assertNotIn("instrument_type", body)  # Not a legal OrderRequest field.
+            self.assertIn("qty", body)
+            self.assertNotIn("notional", body)
+
+    def test_oversized_close_respects_order_cap(self):
+        self.submit(-5000, qty=50)
+        self.assertLessEqual(Decimal(self.posts[-1]["qty"]) * 100, Decimal("1200"))
+
+    def test_short_close_cannot_flip_long(self):
+        self.submit(1000, qty=-1)
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("1"))
+
+    def test_exact_close_preserves_decimal_text(self):
+        text = "0.123456789123456789"
+        self.submit(-100, qty=float(text), qty_text=text)
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal(text))
+
+    def test_minimum_quantity(self):
+        self.assertFalse(self.submit(0.00001))
+        self.assertFalse(self.posts)
+
+    def test_refused_order_does_not_stay_pending(self):
+        self.bot.api = lambda *a, **k: (_ for _ in ()).throw(m.ApiError(422))
+        self.submit(100)
+        self.assertNotIn("pending", self.store.data)
+        self.assertIn('"http_status":422', self.sink.getvalue())
+
+    def test_timeout_keeps_journal(self):
+        self.bot.api = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("sensitive response omitted"))
+        self.submit(100)
+        self.assertIn("pending", self.store.data)
+        self.assertNotIn("sensitive response", self.sink.getvalue())
+        self.assertNotIn("api_key", self.store.path.read_text())
+
+    def test_unknown_order_is_idempotently_replayed(self):
+        self.submit(100)
+        first = self.posts[-1]
+        self.bot.reconcile()
+        self.assertEqual(self.posts[-1], first)
+
+    def test_old_unknown_order_pauses_without_resending(self):
+        self.submit(100)
+        self.store.data["pending"]["created"] -= 1000
+        self.assertTrue(self.bot.reconcile())
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("pending", self.store.data)
+
+    def test_partial_fill_waits_then_cancel_reconciles(self):
+        self.submit(100)
+        body = self.posts[-1]
+        order = {**body, "status": "partially_filled", "filled_qty": "0.5"}
+        self.bot.api = lambda *a, **k: {"items": [order], "has_more": False}
+        self.assertTrue(self.bot.reconcile())
+        self.assertIn("pending", self.store.data)
+        order["status"] = "cancelled"
+        self.assertTrue(self.bot.reconcile())
+        self.assertNotIn("pending", self.store.data)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_stale_partial_requests_cancel_then_waits_for_readback(self):
+        self.submit(100)
+        self.store.data["pending"]["created"] -= 400
+        order = {**self.posts[-1], "id": "offline-order", "status": "partially_filled"}
+        calls = []
+
+        def api(path, payload=None, **kwargs):
+            calls.append((path, kwargs.get("method")))
+            return order if kwargs.get("method") == "DELETE" else {"items": [order], "has_more": False}
+
+        self.bot.api = api
+        self.assertTrue(self.bot.reconcile())
+        self.assertIn(("/v1/orders/offline-order", "DELETE"), calls)
+        self.assertIn("pending", self.store.data)
+        order["status"] = "cancelled"
+        self.assertTrue(self.bot.reconcile())
+        self.assertNotIn("pending", self.store.data)
+
+    def test_persisted_spot_retry_is_blocked(self):
+        self.submit(100)
+        body = self.store.data["pending"]["body"]
+        body["symbol"] = "BTC-USD"
+        with self.assertRaises(ValueError):
+            self.bot.reconcile()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_fill_outage_still_allows_risk_reduction(self):
+        self.qty = "5"
+        self.store.data["peak"] = 11000
+        api = self.bot.api
+
+        def unavailable(path, payload=None, **kwargs):
+            if path.startswith("/v1/fills"):
+                raise m.ApiError(503)
+            return api(path, payload, **kwargs)
+
+        self.bot.api = unavailable
+        result = self.bot.run_step()
+        self.assertEqual(result["status"], "risk")
+        self.assertIsNone(result["fills"])
+        self.assertEqual(result["fill_error"], "ApiError")
+        self.assertEqual(self.posts[-1]["side"], "sell")
+
+    def test_fill_outage_blocks_entries_and_participation(self):
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        api = self.bot.api
+
+        def unavailable(path, payload=None, **kwargs):
+            if path.startswith("/v1/fills"):
+                raise TimeoutError
+            return api(path, payload, **kwargs)
+
+        self.bot.api = unavailable
+        result = self.bot.run_step()
+        self.assertEqual(result["status"], "hold")
+        self.assertIsNone(result["fills"])
+        self.assertFalse(self.posts)
+
+    def test_second_unresolved_order_is_blocked(self):
+        self.submit(100)
+        with self.assertRaises(ValueError):
+            self.submit(100)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_actual_market_method_uses_mid_and_fallback(self):
+        # Remove the instance's ledger-test stub to exercise production method.
+        del self.bot.market
+        rows, now = bar_fixture()
+        bars = m.clean_candles(rows, now, "BTC")
+        close = bars[-1]["c"]
+        with patch.object(m, "fetch_candles", return_value=bars), patch.object(self.bot, "mid", return_value=close * 1.001):
+            price, signal = self.bot.market(BTC, 0)
+            self.assertEqual(price, close * 1.001)
+            self.assertIsNotNone(signal)
+        with patch.object(self.bot, "mid", return_value=close * 1.04):
+            self.assertIsNone(self.bot.market(BTC, 0)[1])
+        self.bot.candle_cache.clear()
+        with patch.object(m, "fetch_candles", side_effect=TimeoutError), patch.object(self.bot, "mid", return_value=101):
+            self.assertEqual(self.bot.market(BTC, 0), (101, None))
+
+    def test_soft_drawdown_halves_target_and_disables_participation(self):
+        self.store.data["peak"] = self.equity / 0.96
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        result = self.bot.run_step()
+        self.assertEqual(result["risk_scale"], 0.5)
+        self.assertLessEqual(Decimal(self.posts[-1]["qty"]) * 100, Decimal("600"))
+        self.assertNotIn("participation_attempts", self.store.data)
+
+    def test_closed_signal_cannot_reverse_in_one_cycle(self):
+        self.qty = "5"
+        self.signal = m.Signal(-1, -2, 0.02, -0.01)
+        self.bot.run_step()
+        self.assertEqual(self.posts[-1]["side"], "sell")
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("5"))
+
+    def test_mock_week_reaches_floor_without_unbounded_churn(self):
+        start = time.time()
+        self.store.data.update(race_start=start, race_end=start + 7 * 86400)
+        base_api = self.api
+        accepted = {}
+        max_gross = 0.0
+
+        def api(path, payload=None, **kwargs):
+            if payload is not None:
+                result = base_api(path, payload)
+                change = Decimal(payload["qty"]) * (1 if payload["side"] == "buy" else -1)
+                self.qty = str(Decimal(self.qty) + change)
+                accepted[payload["client_order_id"]] = {**payload, "status": "filled"}
+                self.fills.append({"id": str(len(self.fills)), "symbol": BTC, "asset_class": "crypto",
+                                   "filled_at": datetime.fromtimestamp(m.time.time(), timezone.utc).isoformat()})
+                return result
+            if path.startswith("/v1/orders?client_order_id="):
+                body = self.store.data["pending"]["body"]
+                return {"items": [accepted[body["client_order_id"]]], "has_more": False}
+            return base_api(path, payload, **kwargs)
+
+        self.bot.api = api
+        for half_hour in range(337):
+            with patch.object(m.time, "time", return_value=start + half_hour * 1800):
+                self.bot.run_step()
+            max_gross = max(max_gross, abs(float(self.qty)) * 100 / self.equity)
+        self.assertEqual(len(self.fills), 12)
+        self.assertEqual(self.store.data["participation_attempts"], 6)
+        self.assertLessEqual(max_gross, 0.01)
+        self.assertEqual(Decimal(self.qty), 0)
+        self.assertTrue(all(m.is_perp(body["symbol"]) for body in self.posts))
+        self.assertTrue(all(re.fullmatch(r"mf1\.abcdef12\.[0-9]+", body["client_order_id"]) for body in self.posts))
+
+    def test_neutral_warmup_and_participation(self):
+        self.store.data["race_start"] = time.time() - 600
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+        self.store.data["race_start"] = time.time() - 10800
+        self.assertEqual(self.bot.run_step()["status"], "participation")
+        self.assertEqual(Decimal(self.posts[-1]["qty"]) * 100, Decimal("100"))
+
+    def test_participation_cooldown_and_budget(self):
+        self.store.data["last_participation"] = time.time() - 60
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.store.data["last_participation"] -= 10000
+        self.store.data["participation_attempts"] = m.PARTICIPATION_MAX
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+
+    def test_actual_fills_disable_participation(self):
+        when = datetime.now(timezone.utc).isoformat()
+        self.fills = [{"id": str(i), "symbol": BTC, "asset_class": "crypto", "filled_at": when}
+                      for i in range(12)]
+        result = self.bot.run_step()
+        self.assertEqual(result["fills"], 12)
+        self.assertEqual(result["status"], "hold")
+        self.assertFalse(self.posts)
+
+    def test_hard_drawdown_flattens_and_latches(self):
+        self.store.data["peak"] = 11000
+        self.qty = "5"
+        self.store.data["last_order"] = {BTC: time.time()}
+        result = self.bot.run_step()
+        self.assertTrue(self.store.data["halted"])
+        self.assertEqual(result["status"], "risk")
+        self.assertEqual(self.posts[-1]["side"], "sell")
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("5"))
+
+    def test_missing_candles_never_adds(self):
+        self.signal = None
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+
+    def test_no_orders_outside_window(self):
+        self.store.data["race_end"] = time.time() - 1
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.assertEqual(self.bot.run_step()["status"], "outside_window")
+        self.assertFalse(self.posts)
+
+    def test_unknown_order_must_not_replay_outside_window(self):
+        self.submit(100)
+        self.store.data["race_end"] = time.time() - 1
+        self.bot.run_step()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_open_perp_order_blocks_additions(self):
+        self.open_orders = [{"id": "old", "symbol": BTC}]
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.assertEqual(self.bot.run_step()["status"], "open_order_wait")
+        self.assertFalse(self.posts)
+
+    def test_pagination_deduplicates_fills(self):
+        pages = iter([{"items": [{"id": "b"}, {"id": "a"}], "has_more": True, "next_cursor": 10},
+                      {"items": [{"id": "a"}, {"id": "c"}], "has_more": False}])
+        self.bot.api = lambda *a, **k: next(pages)
+        self.assertEqual(len(self.bot.pages("/v1/fills")), 3)
+
+    def test_main_once_contains_cycle_error(self):
+        self.bot.run_step = lambda: (_ for _ in ()).throw(TimeoutError("not logged"))
+        with patch.object(m, "build_bot", return_value=self.bot), patch.dict(os.environ, {"ONCE": "1"}):
+            self.assertEqual(m.main(), 0)
+        output = self.sink.getvalue()
+        self.assertIn('"event":"cycle"', output)
+        self.assertIn('"error":"TimeoutError"', output)
+        self.assertNotIn("not logged", output)
+
+
+if __name__ == "__main__":
+    unittest.main()
