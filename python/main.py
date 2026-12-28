@@ -27,8 +27,11 @@ DEFAULT_SYMBOLS = "BTC-PERP.HYPERLIQUID,ETH-PERP.HYPERLIQUID,SOL-PERP.HYPERLIQUI
 SYMBOL_RE = re.compile(r"^[A-Z0-9]{1,16}-PERP\.HYPERLIQUID$")
 COMMIT_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 PUBLIC_URL = "https://api.hyperliquid.xyz/info"
-BAR_MS = 900_000
-MIN_BARS = 97
+BAR_MS = 3_600_000
+CANDLE_INTERVAL = "1h"
+MAX_BARS = 400
+MIN_BARS = 289
+VOL_LOOKBACK = 72
 PER_SYMBOL_CAP = 0.12
 GROSS_CAP = 0.28
 DAILY_VOL_TARGET = 0.0028
@@ -42,16 +45,13 @@ PARTICIPATION_GOAL = 12
 PARTICIPATION_MAX = 24
 PARTICIPATION_INTERVAL = 7200
 HOLD_SECONDS = 5400
-Z_ENTER = 1.25
-Z_CONFIRM = 0.50
-Z_HOLD = 0.25
-SPREAD_ENTER = 0.0030
-ER_MIN = 0.20
-EMA_FAST = 24
-EMA_SLOW = 96
-STOP_VOL_MULT = 1.10
-TRAIL_ACTIVATE_VOL = 1.20
-TRAIL_DIST_VOL = 0.55
+SPREAD_ENTER = 0.0100
+SPREAD_EXIT = 0.0
+EMA_FAST = 96
+EMA_SLOW = 288
+STOP_VOL_MULT = 2.50
+TRAIL_ACTIVATE_VOL = 2.50
+TRAIL_DIST_VOL = 1.00
 STOP_COOLDOWN_SECONDS = 7200
 TERMINAL = {"filled", "cancelled", "canceled", "rejected", "expired"}
 
@@ -136,25 +136,24 @@ def efficiency_ratio(values: list[float], lookback: int) -> float:
 def compute_signal(closes: list[float], previous: int = 0) -> Signal | None:
     if len(closes) < MIN_BARS:
         return None
-    prices = [number(x, positive=True) for x in closes[-200:]]
+    prices = [number(x, positive=True) for x in closes[-MAX_BARS:]]
     returns = [math.log(b / a) for a, b in zip(prices, prices[1:])]
-    sigma = statistics.stdev(returns[-96:])
-    daily_vol = sigma * math.sqrt(96)
-    spread = ema(prices, EMA_FAST) / ema(prices, EMA_SLOW) - 1
-    er = efficiency_ratio(prices, 64)
+    sigma = statistics.stdev(returns[-VOL_LOOKBACK:])
+    daily_vol = sigma * math.sqrt(24.0)
+    spread = ema(prices, EMA_FAST) / ema(prices, EMA_SLOW) - 1.0
+    er = efficiency_ratio(prices, 96)
     if sigma < 1e-8:
-        return Signal(0, 0.0, 0.0, spread, er)
-    z_main = math.log(prices[-1] / prices[-65]) / (sigma * math.sqrt(64))
-    z_confirm = math.log(prices[-1] / prices[-33]) / (sigma * math.sqrt(32))
-    direction = 0
-    if er >= ER_MIN:
-        if z_main > Z_ENTER and z_confirm > Z_CONFIRM and spread > SPREAD_ENTER:
-            direction = 1
-        elif z_main < -Z_ENTER and z_confirm < -Z_CONFIRM and spread < -SPREAD_ENTER:
-            direction = -1
-    # Hysteresis: hold through a modest weakening, but never through disagreement.
-    if direction == 0 and previous != 0 and previous * z_main > Z_HOLD and previous * spread > 0:
+        return Signal(0, 0.0, 0.0, spread, er, 0.0)
+    z_main = math.log(prices[-1] / prices[-97]) / (sigma * math.sqrt(96.0))
+    z_confirm = math.log(prices[-1] / prices[-49]) / (sigma * math.sqrt(48.0))
+    if spread > SPREAD_ENTER:
+        direction = 1
+    elif spread < -SPREAD_ENTER:
+        direction = -1
+    elif previous != 0 and previous * spread > SPREAD_EXIT:
         direction = previous
+    else:
+        direction = 0
     return Signal(direction, z_main, daily_vol, spread, er, z_confirm)
 
 
@@ -181,11 +180,11 @@ def clean_candles(rows: Any, now_ms: int, coin: str) -> list[dict[str, Any]]:
         start, end = int(row["t"]), int(row["T"])
         if end >= now_ms:
             continue
-        if start % BAR_MS or end != start + BAR_MS - 1 or row.get("s") != coin or row.get("i") != "15m":
+        if start % BAR_MS or end != start + BAR_MS - 1 or row.get("s") != coin or row.get("i") != CANDLE_INTERVAL:
             raise ValueError("invalid bar identity")
         close = number(row["c"], positive=True)
         closed[start] = {"t": start, "c": close}
-    bars = [closed[t] for t in sorted(closed)][-200:]
+    bars = [closed[t] for t in sorted(closed)][-MAX_BARS:]
     if len(bars) < MIN_BARS or now_ms - (bars[-1]["t"] + BAR_MS) > BAR_MS:
         raise ValueError("insufficient or stale candles")
     if any(b["t"] - a["t"] != BAR_MS for a, b in zip(bars, bars[1:])):
@@ -199,7 +198,7 @@ def fetch_candles(symbol: str, now_ms: int | None = None) -> list[dict[str, Any]
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     coin = symbol.split("-PERP.")[0]
     rows = fetch_json(PUBLIC_URL, {"type": "candleSnapshot", "req": {
-        "coin": coin, "interval": "15m", "startTime": now_ms - 202 * BAR_MS, "endTime": now_ms,
+        "coin": coin, "interval": CANDLE_INTERVAL, "startTime": now_ms - (MAX_BARS + 2) * BAR_MS, "endTime": now_ms,
     }})
     return clean_candles(rows, now_ms, coin)
 
@@ -368,10 +367,10 @@ class Bot:
                 bars = cached[1]
             signal = compute_signal([row["c"] for row in bars], previous)
         except Exception:
-            # A mid is NOT a substitute for a 15m bar. It can price a reduction,
+            # A mid is NOT a substitute for a 1h bar. It can price a reduction,
             # but missing historical data may never authorize new exposure.
             return self.mid(symbol), None
-        # Size against a fresh mid, not a potentially 15-minute-old close.
+        # Size against a fresh mid, not a potentially hour-old close.
         price = self.mid(symbol)
         if abs(price / bars[-1]["c"] - 1) > 0.03:
             signal = None  # A gap permits de-risking, never a stale entry.
@@ -541,9 +540,6 @@ class Bot:
             if symbol in forced_close:
                 target = 0.0
             if current[symbol] == 0.0 and target != 0.0:
-                btc_sig = signals.get("BTC-PERP.HYPERLIQUID")
-                if symbol != "BTC-PERP.HYPERLIQUID" and btc_sig is not None and target * btc_sig.ema_spread <= 0:
-                    target = 0.0
                 if now < stop_cooldown.get(symbol, 0.0):
                     target = 0.0
             targets[symbol] = target
@@ -607,9 +603,6 @@ class Bot:
                 direction = -1 if value > 0 else 1 if value < 0 else signal.direction or 1
                 if not value:
                     if now < stop_cooldown.get(symbol, 0.0):
-                        continue
-                    btc_sig = signals.get("BTC-PERP.HYPERLIQUID")
-                    if symbol != "BTC-PERP.HYPERLIQUID" and btc_sig is not None and direction * btc_sig.ema_spread <= 0:
                         continue
                 if direction < 0 and not value and not instruments[symbol].get("shortable", False):
                     continue

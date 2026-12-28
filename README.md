@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/predicted-perps-week-01/aehyok/makefun-predicted-perps-week/rank.svg)](https://make.fun/bounty/predicted-perps-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
 [![reward](https://make.fun/badge/predicted-perps-week-01/aehyok/makefun-predicted-perps-week/reward.svg)](https://make.fun/bounty/predicted-perps-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
 
-## Candle Guard v2: paper crypto perpetuals
+## Candle Guard v3: paper crypto perpetuals
 
 Competition entry for `predicted-perps-week-01`. The live implementation is
 `python/main.py`: Python 3.13, standard library only, on Linux/POSIX. It trades
@@ -13,16 +13,18 @@ The unchanged Node starter is not this strategy; do not run both bots.
 
 ### Strategy
 
-- Fetch up to 200 **closed 15-minute Hyperliquid candles** per symbol, with at
-  least 97 contiguous bars. Enter only when 64-bar (16h) momentum z exceeds
-  1.25, 32-bar (8h) confirmation z exceeds 0.50, EMA24/EMA96 (6h/24h) spread
-  exceeds 0.30%, and the 64-bar Kaufman Efficiency Ratio is at least 0.20.
-  Shorts use symmetric negative momentum/spread thresholds. Hold a direction
-  while signed main z exceeds 0.25 and the spread still agrees.
-- New altcoin entries must agree with BTC's EMA spread when a BTC signal is
-  available; a zero BTC spread also blocks them. Existing holds and exits are
-  unaffected. This gate also applies to new participation sleeves.
-- Size inversely to 96-bar realized daily volatility, targeting 0.28% of equity
+- Fetch up to 400 **closed 1-hour Hyperliquid candles** per symbol, with at
+  least 289 contiguous bars. Validate hourly alignment, exact bar end, coin and
+  interval; reject invalid, gapped or stale history and discard forming bars.
+  Trade the EMA96/EMA288 (4-day / 12-day) trend: enter long above a 1.00%
+  (100-bps) spread and short below -1.00%. Inside the entry band, hold only
+  while the signed spread remains above zero (0-bps hysteresis exit).
+  The 96h/48h momentum z-scores and 96h Efficiency Ratio are observability
+  fields, not entry gates; near-zero volatility produces a neutral signal.
+- Each asset follows its own trend independently: no BTC-alt entry gate,
+  including for new participation sleeves. Stop cooldowns still apply.
+- Size inversely to realized daily volatility from the last 72 hourly log
+  returns (sample standard deviation times sqrt(24)), targeting 0.28% of equity
   in daily standalone sleeve volatility before caps. Target notional is at most
   **12% of equity per symbol and 28% gross**, without requesting leverage.
   Quantities use fresh public mids and instrument-specific increments.
@@ -33,9 +35,9 @@ The unchanged Node starter is not this strategy; do not run both bots.
   band and wait only above 13.5% symbol exposure or 29.5% gross exposure;
   reduced-risk trims also bypass them when the delta is at least 0.5% of equity.
   Close before reversing direction. Each order remains capped at 12% of equity.
-- Persist observed position entry and best mids. Stop out at a loss of 1.10x
+- Persist observed position entry and best mids. Stop out at a loss of 2.50x
   daily volatility and block new entries in that symbol for two hours. After a
-  favorable excursion of 1.20x daily volatility, close on a pullback of 0.55x
+  favorable excursion of 2.50x daily volatility, close on a pullback of 1.00x
   daily volatility from the best mid. Stops/trails bypass the ordinary size
   band and wait, but still obey execution safeguards and order caps.
 - At 2.5% drawdown from the persisted equity peak, halve risk budgets. At 5%,
@@ -47,12 +49,16 @@ The unchanged Node starter is not this strategy; do not run both bots.
   allow at most one extra 1%-of-equity participation adjustment every two hours.
   Prefer reducing existing exposure. Otherwise open a tiny sleeve which the
   normal neutral target can close after the holding interval. Stop additional
-  participation at 12 fills or 24 participation attempts; BTC alignment and
-  stop cooldowns also apply to new sleeves, and risk controls win.
+  participation at 12 fills or 24 participation attempts; stop cooldowns also
+  apply to new sleeves, and risk controls win.
 
 See `STRATEGY.md` for formulas and execution safeguards. Fees, spreads and
-funding can outweigh the signal. No claim of positive MPPM, profitability or a
-guaranteed qualification is made; the owner must monitor the official window.
+funding can outweigh the signal. The supplied 180-day BTC/ETH/SOL research
+reports v3 at +$11,460 PnL, +0.191 MPPM, 3.71% maximum drawdown and 304 orders
+at 1x fees, versus v2 at +$739, -0.001, 4.13% and 688 orders. This build has not
+independently reproduced that evaluation; these are not live results or a
+promise of profitability or qualification. The owner must monitor the official
+window.
 
 ### Running the live paper bot
 
@@ -89,8 +95,9 @@ Keep the state file across restarts and machine reboots. It contains no key:
 only an account identifier, race window, peak, counters, cooldowns, position
 entry/best-mid metadata and pending order payload. Position entry is the first
 observed mid for that direction, not a reconstructed fill price; a pre-existing
-holding starts tracking on the first v2 observation. An exclusive lock prevents
-two processes sharing the same path.
+holding without metadata starts tracking on first observation. Existing v2
+metadata and cooldowns carry forward unchanged. An exclusive lock prevents two
+processes sharing the same path.
 The order counter is fsynced before transmission and monotonically increases
 even if the clock rolls backward. Do not delete or move the journal to reset
 a counter, fill budget or drawdown halt; keep one bot instance per agent.
@@ -124,14 +131,16 @@ deadline, so plan and monitor the official window yourself.
 
 ```sh
 python3 -m py_compile python/main.py main.py
-python3 -m unittest discover -s python -p 'test_*.py' -v
-python3 -P -s python/offline_check.py
+python3 -m unittest python/test_main.py -v
+python3 python/offline_check.py
 ```
 
 Unit tests use explicitly mocked ledgers and synthetic fixtures; all networking
-is blocked in those tests. They cover buffered cap trims, entry confirmation and
-chop filtering, BTC alignment, persisted stops/trails and cooldowns, plus a
-simulated neutral seven-day schedule
+is blocked in those tests. They cover hourly candle validation, 96/288 EMA
+entries and zero-bps hysteresis, 72h volatility scaling, independent altcoin
+entries, buffered cap trims, persisted 2.5x stops / 2.5x-1.0x trailing locks
+and cooldowns, journal recovery and drawdown controls, plus a simulated neutral
+seven-day schedule
 which checks the participation budget, tags and exposure. `offline_check.py`
 uses only public Hyperliquid candles and hypothetical $10,000 sizing inputs;
 it prints actual latest-bar signals and checks historical-prefix exposure
