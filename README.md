@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/predicted-perps-week-01/aehyok/makefun-predicted-perps-week/rank.svg)](https://make.fun/bounty/predicted-perps-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
 [![reward](https://make.fun/badge/predicted-perps-week-01/aehyok/makefun-predicted-perps-week/reward.svg)](https://make.fun/bounty/predicted-perps-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
 
-## Candle Guard: paper crypto perpetuals
+## Candle Guard v2: paper crypto perpetuals
 
 Competition entry for `predicted-perps-week-01`. The live implementation is
 `python/main.py`: Python 3.13, standard library only, on Linux/POSIX. It trades
@@ -13,25 +13,42 @@ The unchanged Node starter is not this strategy; do not run both bots.
 
 ### Strategy
 
-- Fetch up to 200 **closed 15-minute Hyperliquid candles** per symbol. A 16/64
-  EMA trend filter must agree with 32-bar volatility-normalized momentum.
-  Long, short and flat are possible; an entry threshold and weaker holding
-  threshold reduce noise-driven flips. At least 97 contiguous bars are required.
-- Size inversely to 96-bar realized daily volatility, targeting 0.25% of equity
+- Fetch up to 200 **closed 15-minute Hyperliquid candles** per symbol, with at
+  least 97 contiguous bars. Enter only when 64-bar (16h) momentum z exceeds
+  1.25, 32-bar (8h) confirmation z exceeds 0.50, EMA24/EMA96 (6h/24h) spread
+  exceeds 0.30%, and the 64-bar Kaufman Efficiency Ratio is at least 0.20.
+  Shorts use symmetric negative momentum/spread thresholds. Hold a direction
+  while signed main z exceeds 0.25 and the spread still agrees.
+- New altcoin entries must agree with BTC's EMA spread when a BTC signal is
+  available; a zero BTC spread also blocks them. Existing holds and exits are
+  unaffected. This gate also applies to new participation sleeves.
+- Size inversely to 96-bar realized daily volatility, targeting 0.28% of equity
   in daily standalone sleeve volatility before caps. Target notional is at most
-  **12% of equity per symbol and 30% gross**, without requesting leverage.
+  **12% of equity per symbol and 28% gross**, without requesting leverage.
   Quantities use fresh public mids and instrument-specific increments.
-- Ignore ordinary target changes below 1.5% of equity; wait at least 30 minutes
-  between ordinary orders on a symbol. Close before reversing direction.
-- At 3% drawdown from the persisted equity peak, halve risk budgets. At 6%,
-  latch a zero-exposure target; reductions bypass the normal cooldown. A
+- Ignore ordinary target changes below 3% of equity; wait at least 90 minutes
+  between ordinary symbol orders. Full exits bypass the size band, and
+  non-full-close orders below 0.5% of equity are skipped, including after
+  quantity rounding. Cap trims bypass the
+  band and wait only above 13.5% symbol exposure or 29.5% gross exposure;
+  reduced-risk trims also bypass them when the delta is at least 0.5% of equity.
+  Close before reversing direction. Each order remains capped at 12% of equity.
+- Persist observed position entry and best mids. Stop out at a loss of 1.10x
+  daily volatility and block new entries in that symbol for two hours. After a
+  favorable excursion of 1.20x daily volatility, close on a pullback of 0.55x
+  daily volatility from the best mid. Stops/trails bypass the ordinary size
+  band and wait, but still obey execution safeguards and order caps.
+- At 2.5% drawdown from the persisted equity peak, halve risk budgets. At 5%,
+  latch a zero-exposure target; qualifying risk reductions bypass the normal
+  cooldown. A
   liquidation detected in the ledger also latches the halt. These are risk
   controls, not guaranteed loss limits: execution, price gaps and outages matter.
 - After two hours, if the configured window has fewer than 12 actual fills,
   allow at most one extra 1%-of-equity participation adjustment every two hours.
   Prefer reducing existing exposure. Otherwise open a tiny sleeve which the
   normal neutral target can close after the holding interval. Stop additional
-  participation at 12 fills or 24 participation attempts; risk controls win.
+  participation at 12 fills or 24 participation attempts; BTC alignment and
+  stop cooldowns also apply to new sleeves, and risk controls win.
 
 See `STRATEGY.md` for formulas and execution safeguards. Fees, spreads and
 funding can outweigh the signal. No claim of positive MPPM, profitability or a
@@ -69,8 +86,11 @@ per-cycle HTTP, JSON and other ordinary exceptions produce a UTC JSON log line
 and the next cycle retries. Logs never include HTTP response bodies or keys.
 
 Keep the state file across restarts and machine reboots. It contains no key:
-only an account identifier, race window, peak, counters, cooldowns and pending
-order payload. An exclusive lock prevents two processes sharing the same path.
+only an account identifier, race window, peak, counters, cooldowns, position
+entry/best-mid metadata and pending order payload. Position entry is the first
+observed mid for that direction, not a reconstructed fill price; a pre-existing
+holding starts tracking on the first v2 observation. An exclusive lock prevents
+two processes sharing the same path.
 The order counter is fsynced before transmission and monotonically increases
 even if the clock rolls backward. Do not delete or move the journal to reset
 a counter, fill budget or drawdown halt; keep one bot instance per agent.
@@ -93,7 +113,9 @@ also disables fresh entries. If a held symbol cannot be valued, the cycle
 places nothing. Unknown/out-of-class holdings or fills stop that cycle for
 operator review. Unmarked (`at_cost`) account equity blocks additions. A fill
 history outage also blocks additions and participation, but still allows
-equity-driven risk reductions. Outside
+equity-driven risk reductions. Position stops/trails need a valid daily
+volatility signal; missing history does not invent one. Stops are polled local
+targets, not resting exchange orders or guaranteed execution prices. Outside
 the configured window, there are no new placements; pending orders can still
 be inspected or cancelled. Positions are not automatically flattened at the
 deadline, so plan and monitor the official window yourself.
@@ -107,7 +129,9 @@ python3 -P -s python/offline_check.py
 ```
 
 Unit tests use explicitly mocked ledgers and synthetic fixtures; all networking
-is blocked in those tests. They include a simulated neutral seven-day schedule
+is blocked in those tests. They cover buffered cap trims, entry confirmation and
+chop filtering, BTC alignment, persisted stops/trails and cooldowns, plus a
+simulated neutral seven-day schedule
 which checks the participation budget, tags and exposure. `offline_check.py`
 uses only public Hyperliquid candles and hypothetical $10,000 sizing inputs;
 it prints actual latest-bar signals and checks historical-prefix exposure

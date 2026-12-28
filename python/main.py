@@ -30,16 +30,29 @@ PUBLIC_URL = "https://api.hyperliquid.xyz/info"
 BAR_MS = 900_000
 MIN_BARS = 97
 PER_SYMBOL_CAP = 0.12
-GROSS_CAP = 0.30
-DAILY_VOL_TARGET = 0.0025
-REBALANCE_BAND = 0.015
+GROSS_CAP = 0.28
+DAILY_VOL_TARGET = 0.0028
+REBALANCE_BAND = 0.030
+TRIM_BUFFER = 0.015
+MIN_ORDER_FRACTION = 0.005
 ORDER_CAP = 0.12
-SOFT_DRAWDOWN = 0.03
-HARD_DRAWDOWN = 0.06
+SOFT_DRAWDOWN = 0.025
+HARD_DRAWDOWN = 0.05
 PARTICIPATION_GOAL = 12
 PARTICIPATION_MAX = 24
 PARTICIPATION_INTERVAL = 7200
-HOLD_SECONDS = 1800
+HOLD_SECONDS = 5400
+Z_ENTER = 1.25
+Z_CONFIRM = 0.50
+Z_HOLD = 0.25
+SPREAD_ENTER = 0.0030
+ER_MIN = 0.20
+EMA_FAST = 24
+EMA_SLOW = 96
+STOP_VOL_MULT = 1.10
+TRAIL_ACTIVATE_VOL = 1.20
+TRAIL_DIST_VOL = 0.55
+STOP_COOLDOWN_SECONDS = 7200
 TERMINAL = {"filled", "cancelled", "canceled", "rejected", "expired"}
 
 
@@ -102,6 +115,8 @@ class Signal:
     momentum_z: float
     daily_vol: float
     ema_spread: float
+    efficiency_ratio: float = 0.0
+    confirm_z: float = 0.0
 
 
 def ema(values: list[float], span: int) -> float:
@@ -112,6 +127,12 @@ def ema(values: list[float], span: int) -> float:
     return level
 
 
+def efficiency_ratio(values: list[float], lookback: int) -> float:
+    segment = values[-(lookback + 1):]
+    path = sum(abs(b - a) for a, b in zip(segment, segment[1:]))
+    return abs(segment[-1] - segment[0]) / path if path > 1e-12 else 0.0
+
+
 def compute_signal(closes: list[float], previous: int = 0) -> Signal | None:
     if len(closes) < MIN_BARS:
         return None
@@ -119,15 +140,22 @@ def compute_signal(closes: list[float], previous: int = 0) -> Signal | None:
     returns = [math.log(b / a) for a, b in zip(prices, prices[1:])]
     sigma = statistics.stdev(returns[-96:])
     daily_vol = sigma * math.sqrt(96)
-    spread = ema(prices, 16) / ema(prices, 64) - 1
+    spread = ema(prices, EMA_FAST) / ema(prices, EMA_SLOW) - 1
+    er = efficiency_ratio(prices, 64)
     if sigma < 1e-8:
-        return Signal(0, 0.0, 0.0, spread)
-    z = math.log(prices[-1] / prices[-33]) / (sigma * math.sqrt(32))
-    direction = 1 if z > 0.75 and spread > 0.0005 else -1 if z < -0.75 and spread < -0.0005 else 0
+        return Signal(0, 0.0, 0.0, spread, er)
+    z_main = math.log(prices[-1] / prices[-65]) / (sigma * math.sqrt(64))
+    z_confirm = math.log(prices[-1] / prices[-33]) / (sigma * math.sqrt(32))
+    direction = 0
+    if er >= ER_MIN:
+        if z_main > Z_ENTER and z_confirm > Z_CONFIRM and spread > SPREAD_ENTER:
+            direction = 1
+        elif z_main < -Z_ENTER and z_confirm < -Z_CONFIRM and spread < -SPREAD_ENTER:
+            direction = -1
     # Hysteresis: hold through a modest weakening, but never through disagreement.
-    if direction == 0 and previous * z > 0.20 and previous * spread > 0:
+    if direction == 0 and previous != 0 and previous * z_main > Z_HOLD and previous * spread > 0:
         direction = previous
-    return Signal(direction, z, daily_vol, spread)
+    return Signal(direction, z_main, daily_vol, spread, er, z_confirm)
 
 
 def target_notional(equity: float, signal: Signal | None, risk_scale: float = 1.0) -> float:
@@ -190,6 +218,8 @@ class StateStore:
             self.data = json.loads(self.path.read_text()) if self.path.exists() else {}
             if not isinstance(self.data, dict):
                 raise ValueError("invalid state; do not discard an order journal")
+            self.data.setdefault("pos_meta", {})
+            self.data.setdefault("stop_cooldown", {})
         except Exception:
             self.lock.close()
             raise
@@ -364,15 +394,20 @@ class Bot:
         closing = current_qty * delta < 0
         # Never cross through flat in one order, even on a signal reversal.
         amount = min(amount, abs(current_qty) * price) if closing else amount
+        full_close = closing and amount >= abs(current_qty) * price
+        if not full_close and amount < equity * MIN_ORDER_FRACTION:
+            return False
         increment = Decimal(str(instrument["qty_increment"]))
         minimum = Decimal(str(instrument["min_qty"]))
         if not increment.is_finite() or increment <= 0 or not minimum.is_finite() or minimum <= 0:
             raise ValueError("invalid quantity constraints")
         raw = Decimal(str(amount)) / Decimal(str(price))
         qty = (raw / increment).to_integral_value(rounding=ROUND_DOWN) * increment
-        if closing and amount >= abs(current_qty) * price:
+        if full_close:
             # Full close preserves tiny quantities rather than rounding to zero.
             qty = abs(Decimal(qty_text)) if qty_text is not None else Decimal(str(abs(current_qty)))
+        if not full_close and qty * Decimal(str(price)) < Decimal(str(equity)) * Decimal(str(MIN_ORDER_FRACTION)):
+            return False
         if qty <= 0 or (qty < minimum and not closing):
             return False
         body = {"client_order_id": self.store.next_id(self.commit8), "symbol": symbol,
@@ -462,6 +497,34 @@ class Bot:
         if any(symbol not in prices for symbol in positions):
             return {**summary, "status": "held_price_unavailable", "errors": errors}
 
+        pos_meta = self.data.setdefault("pos_meta", {})
+        stop_cooldown = self.data.setdefault("stop_cooldown", {})
+        old_meta = {symbol: dict(meta) for symbol, meta in pos_meta.items()}
+        old_cooldown = dict(stop_cooldown)
+        forced_close = {}
+        for symbol, price in prices.items():
+            qty = positions.get(symbol, 0.0)
+            if qty == 0:
+                pos_meta.pop(symbol, None)
+                continue
+            pos_dir = 1 if qty > 0 else -1
+            if symbol not in pos_meta or pos_meta[symbol].get("dir") != pos_dir:
+                pos_meta[symbol] = {"dir": pos_dir, "entry": price, "best": price}
+            meta = pos_meta[symbol]
+            meta["best"] = max(meta["best"], price) if pos_dir > 0 else min(meta["best"], price)
+            signal = signals[symbol]
+            if signal is not None and signal.daily_vol > 1e-8:
+                unreal = pos_dir * (price / meta["entry"] - 1)
+                peak_gain = pos_dir * (meta["best"] / meta["entry"] - 1)
+                pullback = pos_dir * (meta["best"] - price) / meta["best"]
+                if unreal <= -STOP_VOL_MULT * signal.daily_vol:
+                    forced_close[symbol] = "stop"
+                    stop_cooldown[symbol] = now + STOP_COOLDOWN_SECONDS
+                elif peak_gain >= TRAIL_ACTIVATE_VOL * signal.daily_vol and pullback >= TRAIL_DIST_VOL * signal.daily_vol:
+                    forced_close[symbol] = "trail"
+        if pos_meta != old_meta or stop_cooldown != old_cooldown:
+            self.store.save()
+
         targets = {}
         for symbol in prices:
             signal = signals[symbol]
@@ -475,6 +538,14 @@ class Bot:
                 target = 0.0
             if target < 0 and not instrument.get("shortable", False):
                 target = 0.0
+            if symbol in forced_close:
+                target = 0.0
+            if current[symbol] == 0.0 and target != 0.0:
+                btc_sig = signals.get("BTC-PERP.HYPERLIQUID")
+                if symbol != "BTC-PERP.HYPERLIQUID" and btc_sig is not None and target * btc_sig.ema_spread <= 0:
+                    target = 0.0
+                if now < stop_cooldown.get(symbol, 0.0):
+                    target = 0.0
             targets[symbol] = target
         targets = cap_targets(targets, equity, risk_scale)
         gross = sum(abs(x) for x in current.values())
@@ -489,11 +560,16 @@ class Bot:
                 target = 0.0
             delta = target - value
             reducing = value * delta < 0
-            risk_trim = reducing and (risk_scale < 1 or gross > equity * GROSS_CAP or abs(value) > equity * PER_SYMBOL_CAP)
+            risk_trim = reducing and (
+                (risk_scale < 1 and abs(delta) >= equity * MIN_ORDER_FRACTION)
+                or gross > equity * (GROSS_CAP + TRIM_BUFFER)
+                or abs(value) > equity * (PER_SYMBOL_CAP + TRIM_BUFFER)
+            )
+            forced = symbol in forced_close
             close = reducing and target == 0
-            if abs(delta) < equity * REBALANCE_BAND and not close and not risk_trim:
+            if abs(delta) < equity * REBALANCE_BAND and not close and not risk_trim and not forced:
                 continue
-            if not risk_trim and now - self.data.get("last_order", {}).get(symbol, 0) < HOLD_SECONDS:
+            if not risk_trim and not forced and now - self.data.get("last_order", {}).get(symbol, 0) < HOLD_SECONDS:
                 continue
             if not instruments[symbol].get("tradable"):
                 continue
@@ -503,9 +579,12 @@ class Bot:
                 room = min(equity * GROSS_CAP * risk_scale - gross,
                            equity * PER_SYMBOL_CAP * risk_scale - abs(value))
                 delta = math.copysign(min(abs(delta), max(0.0, room)), delta)
+            if not close and abs(delta) < equity * MIN_ORDER_FRACTION:
+                continue
             if abs(delta) < 0.01:
                 continue
-            candidates.append((not reducing, -abs(delta), symbol, delta, "risk" if risk_trim else "trend"))
+            purpose = forced_close.get(symbol, "risk" if risk_trim else "trend")
+            candidates.append((not reducing, -abs(delta), symbol, delta, purpose))
         # One globally journaled order at a time. Reductions always go first.
         for _, _, symbol, delta, purpose in sorted(candidates):
             if self.submit(symbol, delta, positions.get(symbol, 0.0), prices[symbol], instruments[symbol], equity, purpose,
@@ -526,10 +605,16 @@ class Bot:
                 value = current[symbol]
                 # Prefer reducing an existing position; otherwise a tiny sleeve.
                 direction = -1 if value > 0 else 1 if value < 0 else signal.direction or 1
+                if not value:
+                    if now < stop_cooldown.get(symbol, 0.0):
+                        continue
+                    btc_sig = signals.get("BTC-PERP.HYPERLIQUID")
+                    if symbol != "BTC-PERP.HYPERLIQUID" and btc_sig is not None and direction * btc_sig.ema_spread <= 0:
+                        continue
                 if direction < 0 and not value and not instruments[symbol].get("shortable", False):
                     continue
                 amount = min(equity * 0.01, abs(value)) if value else min(equity * 0.01, max(0.0, equity * GROSS_CAP - gross))
-                if amount < equity * 0.005:
+                if amount < equity * MIN_ORDER_FRACTION:
                     continue
                 if self.submit(symbol, direction * amount, positions.get(symbol, 0.0), prices[symbol], instruments[symbol], equity, "participation",
                                qty_text=position_text.get(symbol)):

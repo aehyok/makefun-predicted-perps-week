@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import statistics
 import sys
 import tempfile
 import time
@@ -65,8 +66,52 @@ class Indicators(unittest.TestCase):
 
     def test_portfolio_cap(self):
         targets = m.cap_targets({BTC: 1200, ETH: -1200, SOL: 1200}, 10000)
-        self.assertLessEqual(sum(abs(x) for x in targets.values()), 3000)
-        self.assertEqual(targets[ETH], -1000)
+        self.assertLessEqual(sum(abs(x) for x in targets.values()), 10000 * m.GROSS_CAP)
+        self.assertAlmostEqual(targets[ETH], -10000 * m.GROSS_CAP / 3)
+
+    def test_efficiency_ratio_uses_last_lookback_prices(self):
+        self.assertEqual(m.efficiency_ratio([], 64), 0.0)
+        self.assertEqual(m.efficiency_ratio([100] * 65, 64), 0.0)
+        self.assertEqual(m.efficiency_ratio([0, 100, 101, 102], 2), 1.0)
+        self.assertEqual(m.efficiency_ratio([102, 101, 100], 2), 1.0)
+        self.assertEqual(m.efficiency_ratio([100, 101, 100], 2), 0.0)
+
+    def test_efficiency_ratio_blocks_choppy_momentum(self):
+        for direction in [1, -1]:
+            prices = [100 * math.exp(direction * (0.001 * i + 0.003 * (-1) ** i)) for i in range(200)]
+            signal = m.compute_signal(prices)
+            self.assertGreater(direction * signal.momentum_z, m.Z_ENTER)
+            self.assertGreater(direction * signal.confirm_z, m.Z_CONFIRM)
+            self.assertGreater(direction * signal.ema_spread, m.SPREAD_ENTER)
+            self.assertLess(signal.efficiency_ratio, m.ER_MIN)
+            self.assertEqual(signal.direction, 0)
+            with patch.object(m, "ER_MIN", 0.0):
+                self.assertEqual(m.compute_signal(prices).direction, direction)
+
+    def test_dual_horizon_confirmation_and_hysteresis(self):
+        for direction in [1, -1]:
+            prices = [100 * math.exp(direction * (0.004 * min(i, 167) - 0.001 * max(0, i - 167))
+                                     + 0.0002 * math.sin(i)) for i in range(200)]
+            signal = m.compute_signal(prices)
+            self.assertGreater(direction * signal.momentum_z, m.Z_ENTER)
+            self.assertGreater(signal.efficiency_ratio, m.ER_MIN)
+            self.assertGreater(direction * signal.ema_spread, m.SPREAD_ENTER)
+            self.assertLess(direction * signal.confirm_z, 0)
+            self.assertEqual(signal.direction, 0)
+            self.assertEqual(m.compute_signal(prices, direction).direction, direction)
+            self.assertEqual(m.compute_signal(prices, -direction).direction, 0)
+
+    def test_signal_formulas_and_backward_compatible_fields(self):
+        prices = [100 * math.exp(0.001 * i + 0.0002 * math.sin(i)) for i in range(m.MIN_BARS)]
+        signal = m.compute_signal(prices)
+        sigma = statistics.stdev([math.log(b / a) for a, b in zip(prices, prices[1:])][-96:])
+        self.assertAlmostEqual(signal.momentum_z, math.log(prices[-1] / prices[-65]) / (sigma * math.sqrt(64)))
+        self.assertAlmostEqual(signal.confirm_z, math.log(prices[-1] / prices[-33]) / (sigma * math.sqrt(32)))
+        self.assertAlmostEqual(signal.ema_spread, m.ema(prices, 24) / m.ema(prices, 96) - 1)
+        self.assertAlmostEqual(signal.efficiency_ratio, m.efficiency_ratio(prices, 64))
+        self.assertEqual(signal.direction, 1)
+        self.assertEqual(m.Signal(1, 2, 0.02, 0.01).confirm_z, 0.0)
+        self.assertEqual(m.Signal(1, 2, 0.02, 0.01).efficiency_ratio, 0.0)
 
     def test_bad_prices(self):
         for value in [0, -1, float("nan"), float("inf")]:
@@ -105,12 +150,14 @@ class Execution(unittest.TestCase):
         self.bot = m.Bot("https://api.predicted.gg", "", "abcdef12", [BTC], self.store)
         self.posts = []
         self.qty = "0"
+        self.position_symbol = BTC
+        self.price = 100.0
         self.equity = 10000.0
         self.fills = []
         self.open_orders = []
         self.signal = m.Signal(0, 0, 0.02, 0)
         self.bot.api = self.api
-        self.bot.market = lambda symbol, previous: (100.0, self.signal)
+        self.bot.market = lambda symbol, previous: (self.price, self.signal)
         self.guard = patch.object(m, "fetch_json", side_effect=AssertionError("network is forbidden in unit tests"))
         self.guard.start()
         self.sink = io.StringIO()
@@ -132,13 +179,13 @@ class Execution(unittest.TestCase):
             return {"equity": str(self.equity), "agent_id": "offline-agent"}
         if path == "/v1/positions":
             return {"items": [] if Decimal(self.qty) == 0 else [
-                {"symbol": BTC, "qty": self.qty, "asset_class": "crypto", "instrument_type": "perp"}]}
+                {"symbol": self.position_symbol, "qty": self.qty, "asset_class": "crypto", "instrument_type": "perp"}]}
         if path.startswith("/v1/orders?status=open"):
             return {"items": self.open_orders, "has_more": False}
         if path.startswith("/v1/fills?"):
             return {"items": self.fills, "has_more": False}
         if path.startswith("/v1/instruments/"):
-            return instrument()
+            return instrument(path.rsplit("/", 1)[-1])
         if path.startswith("/v1/orders?client_order_id="):
             return {"items": [], "has_more": False}
         raise AssertionError("unexpected mocked route")
@@ -201,6 +248,224 @@ class Execution(unittest.TestCase):
     def test_minimum_quantity(self):
         self.assertFalse(self.submit(0.00001))
         self.assertFalse(self.posts)
+
+    def test_minimum_order_fraction_except_full_close(self):
+        self.assertFalse(self.submit(49.99))
+        self.assertFalse(self.submit(-49.99, qty=5))
+        self.assertFalse(self.posts)
+        self.assertTrue(self.submit(-10, qty=0.1, qty_text="0.100000000000000000"))
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("0.1"))
+
+    def test_minimum_order_fraction_checked_after_rounding(self):
+        venue = {**instrument(), "qty_increment": "0.0001"}
+        self.assertFalse(self.bot.submit(BTC, -52.70, 0.0107, 61000.0, venue, 10000.0, "risk"))
+        self.assertFalse(self.posts)
+        self.assertNotIn("seq", self.store.data)
+        self.assertNotIn("last_order", self.store.data)
+        self.assertTrue(self.bot.submit(BTC, 61.0, 0.0, 61000.0, venue, 10000.0, "trend"))
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("0.001"))
+
+    def test_cap_drift_within_buffer_does_not_micro_trim(self):
+        self.qty = "12.01"
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.store.data["last_participation"] = time.time()
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+        # Even a deviation over the minimum order size remains inside the band.
+        self.qty = "13"
+        self.store.data["last_order"] = {BTC: time.time()}
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+
+    def test_symbol_breach_beyond_buffer_trims_despite_hold(self):
+        self.qty = "13.6"
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.store.data["last_order"] = {BTC: time.time()}
+        self.assertEqual(self.bot.run_step()["status"], "risk")
+        self.assertEqual(self.posts[-1]["side"], "sell")
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("1.6"))
+
+    def test_gross_trim_buffer_independent_of_symbol_cap(self):
+        self.bot.symbols = [BTC, ETH, SOL]
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.store.data["last_order"] = {symbol: time.time() for symbol in self.bot.symbols}
+        self.store.data["last_participation"] = time.time()
+        qty = "9.66666"
+
+        def api(path, payload=None, **kwargs):
+            if path == "/v1/positions":
+                return {"items": [{"symbol": symbol, "qty": qty, "asset_class": "crypto",
+                                   "instrument_type": "perp"} for symbol in self.bot.symbols]}
+            return self.api(path, payload, **kwargs)
+
+        self.bot.api = api
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+        qty = "10"
+        self.assertEqual(self.bot.run_step()["status"], "risk")
+        self.assertEqual(self.posts[-1]["side"], "sell")
+        notional = Decimal(self.posts[-1]["qty"]) * 100
+        self.assertGreaterEqual(notional, Decimal("50"))
+        self.assertLess(notional, Decimal("300"))
+
+    def test_soft_risk_micro_delta_does_not_bypass_hold(self):
+        self.store.data["peak"] = self.equity / 0.97
+        self.qty = "6.01"
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.store.data["last_order"] = {BTC: time.time()}
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+
+    def configure_alt(self, direction=1, btc_spread=-0.01):
+        self.bot.symbols = [ETH, BTC]
+        self.position_symbol = ETH
+        self.signal = m.Signal(direction, direction * 2, 0.02, direction * 0.01)
+        btc_signal = m.Signal(0, 0, 0.02, btc_spread)
+        self.bot.market = lambda symbol, previous: (self.price, self.signal if symbol == ETH else btc_signal)
+
+    def test_btc_alignment_blocks_misaligned_and_zero_trend_entries(self):
+        for direction in [1, -1]:
+            for spread in [-direction * 0.01, 0.0]:
+                with self.subTest(direction=direction, btc_spread=spread):
+                    self.configure_alt(direction, spread)
+                    self.store.data["last_participation"] = time.time()
+                    self.assertEqual(self.bot.run_step()["status"], "hold")
+                    self.assertFalse(self.posts)
+
+    def test_btc_alignment_permits_aligned_entries(self):
+        for direction in [1, -1]:
+            with self.subTest(direction=direction):
+                self.configure_alt(direction, direction * 0.01)
+                self.assertEqual(self.bot.run_step()["status"], "trend")
+                self.assertEqual(self.posts[-1]["symbol"], ETH)
+                self.assertEqual(self.posts[-1]["side"], "buy" if direction > 0 else "sell")
+                self.store.data.pop("pending")
+                self.store.data.pop("last_order")
+
+    def test_btc_alignment_does_not_block_existing_hold_or_exit(self):
+        self.configure_alt()
+        self.qty = "12"
+        self.store.data["last_participation"] = time.time()
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+        self.signal = m.Signal(0, 0, 0.02, 0)
+        self.assertEqual(self.bot.run_step()["status"], "trend")
+        self.assertEqual(self.posts[-1]["symbol"], ETH)
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("12"))
+
+    def test_participation_cannot_bypass_btc_alignment(self):
+        self.configure_alt()
+        # No BTC participation fallback; misaligned ETH must remain flat.
+        self.bot.market = lambda symbol, previous: (100, self.signal if symbol == ETH else m.Signal(0, 0, 0, -0.01))
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+
+    def reopen_store(self):
+        self.store.lock.close()
+        self.store = m.StateStore(Path(self.tmp.name) / "state.json")
+        self.bot.store = self.store
+
+    def test_stop_loss_and_cooldown_persist_and_expire(self):
+        now = time.time()
+        self.qty = "1"
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.store.data["pos_meta"][BTC] = {"dir": 1, "entry": 100.0, "best": 100.0}
+        self.store.data["last_order"] = {BTC: now}
+        self.price = 97.0
+        with patch.object(m.time, "time", return_value=now):
+            self.assertEqual(self.bot.run_step()["status"], "stop")
+        self.assertEqual(self.posts[-1]["side"], "sell")
+        self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("1"))
+        self.reopen_store()
+        self.assertEqual(self.store.data["pos_meta"][BTC]["entry"], 100.0)
+        self.assertEqual(self.store.data["stop_cooldown"][BTC], now + m.STOP_COOLDOWN_SECONDS)
+        self.store.data.pop("pending")  # Mock a terminal full fill.
+        self.qty = "0"
+        self.price = 100.0
+        with patch.object(m.time, "time", return_value=now + m.HOLD_SECONDS + 1):
+            self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn(BTC, self.store.data["pos_meta"])
+        self.reopen_store()
+        self.assertNotIn(BTC, self.store.data["pos_meta"])
+        self.assertIn(BTC, self.store.data["stop_cooldown"])
+        with patch.object(m.time, "time", return_value=now + m.STOP_COOLDOWN_SECONDS + 1):
+            self.assertEqual(self.bot.run_step()["status"], "trend")
+        self.assertEqual(self.posts[-1]["side"], "buy")
+
+    def test_short_stop_and_volatility_scaled_threshold(self):
+        self.qty = "-1"
+        self.signal = m.Signal(-1, -2, 0.04, -0.01)
+        self.store.data["pos_meta"][BTC] = {"dir": -1, "entry": 100.0, "best": 100.0}
+        self.store.data["last_order"] = {BTC: time.time()}
+        self.price = 103.0
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.assertFalse(self.posts)
+        self.assertNotIn(BTC, self.store.data["stop_cooldown"])
+        self.signal = m.Signal(-1, -2, 0.02, -0.01)
+        self.assertEqual(self.bot.run_step()["status"], "stop")
+        self.assertEqual(self.posts[-1]["side"], "buy")
+
+    def test_forced_stop_can_fully_close_below_minimum(self):
+        self.qty = "0.1"
+        self.price = 97.0
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.store.data["pos_meta"][BTC] = {"dir": 1, "entry": 100.0, "best": 100.0}
+        self.store.data["last_order"] = {BTC: time.time()}
+        self.assertEqual(self.bot.run_step()["status"], "stop")
+        self.assertEqual(self.posts[-1]["qty"], "0.1")
+
+    def test_trailing_profit_lock_long_and_short_persisted(self):
+        now = time.time()
+        for direction, best, retraced in [(1, 105.0, 103.0), (-1, 95.0, 97.0)]:
+            with self.subTest(direction=direction):
+                self.qty = str(direction)
+                self.signal = m.Signal(direction, direction * 2, 0.02, direction * 0.01)
+                self.store.data["pos_meta"][BTC] = {"dir": direction, "entry": 100.0, "best": 100.0}
+                self.store.data["last_order"] = {BTC: now}
+                self.price = best
+                self.assertEqual(self.bot.run_step()["status"], "hold")
+                self.reopen_store()
+                self.assertEqual(self.store.data["pos_meta"][BTC]["best"], best)
+                self.price = retraced
+                self.assertEqual(self.bot.run_step()["status"], "trail")
+                self.assertEqual(self.posts[-1]["side"], "sell" if direction > 0 else "buy")
+                self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("1"))
+                self.assertNotIn(BTC, self.store.data["stop_cooldown"])
+                self.store.data.pop("pending")
+
+    def test_trailing_requires_activation_and_distance(self):
+        self.qty = "1"
+        self.signal = m.Signal(1, 2, 0.02, 0.01)
+        self.store.data["last_order"] = {BTC: time.time()}
+        for best, price in [(102.0, 100.5), (105.0, 104.5)]:
+            self.store.data["pos_meta"][BTC] = {"dir": 1, "entry": 100.0, "best": best}
+            self.price = price
+            self.assertEqual(self.bot.run_step()["status"], "hold")
+            self.assertFalse(self.posts)
+
+    def test_position_metadata_initializes_and_resets_on_direction_change(self):
+        self.qty = "1"
+        self.signal = None
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.reopen_store()
+        self.assertEqual(self.store.data["pos_meta"][BTC], {"dir": 1, "entry": 100.0, "best": 100.0})
+        self.qty = "-1"
+        self.price = 99.0
+        self.assertEqual(self.bot.run_step()["status"], "hold")
+        self.reopen_store()
+        self.assertEqual(self.store.data["pos_meta"][BTC], {"dir": -1, "entry": 99.0, "best": 99.0})
+
+    def test_missing_volatility_does_not_trigger_position_stops(self):
+        self.qty = "1"
+        self.price = 90.0
+        self.store.data["pos_meta"][BTC] = {"dir": 1, "entry": 100.0, "best": 100.0}
+        self.store.data["last_order"] = {BTC: time.time()}
+        for signal in [None, m.Signal(1, 2, 0.0, 0.01)]:
+            self.signal = signal
+            self.assertEqual(self.bot.run_step()["status"], "hold")
+            self.assertFalse(self.posts)
+            self.assertNotIn(BTC, self.store.data["stop_cooldown"])
 
     def test_refused_order_does_not_stay_pending(self):
         self.bot.api = lambda *a, **k: (_ for _ in ()).throw(m.ApiError(422))
