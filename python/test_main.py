@@ -49,13 +49,14 @@ class Indicators(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
 
-    def test_v3_parameters_and_unchanged_risk_limits(self):
+    def test_v3_1_parameters_and_unchanged_risk_limits(self):
         expected = {
             "BAR_MS": 3_600_000, "CANDLE_INTERVAL": "1h", "MAX_BARS": 400,
             "MIN_BARS": 289, "VOL_LOOKBACK": 72, "EMA_FAST": 96, "EMA_SLOW": 288,
             "SPREAD_ENTER": 0.0100, "SPREAD_EXIT": 0.0, "STOP_VOL_MULT": 2.50,
             "TRAIL_ACTIVATE_VOL": 2.50, "TRAIL_DIST_VOL": 1.00,
-            "STOP_COOLDOWN_SECONDS": 7200, "PER_SYMBOL_CAP": 0.12, "GROSS_CAP": 0.28,
+            "STOP_COOLDOWN_SECONDS": 7200, "TRAIL_COOLDOWN_SECONDS": 21600,
+            "PER_SYMBOL_CAP": 0.12, "GROSS_CAP": 0.28,
             "DAILY_VOL_TARGET": 0.0028, "REBALANCE_BAND": 0.030, "TRIM_BUFFER": 0.015,
             "MIN_ORDER_FRACTION": 0.005, "ORDER_CAP": 0.12, "HOLD_SECONDS": 5400,
             "SOFT_DRAWDOWN": 0.025, "HARD_DRAWDOWN": 0.05, "PARTICIPATION_GOAL": 12,
@@ -562,11 +563,74 @@ class Execution(unittest.TestCase):
                 self.reopen_store()
                 self.assertEqual(self.store.data["pos_meta"][BTC]["best"], best)
                 self.price = retraced
-                self.assertEqual(self.bot.run_step()["status"], "trail")
+                with patch.object(m.time, "time", return_value=now):
+                    self.assertEqual(self.bot.run_step()["status"], "trail")
                 self.assertEqual(self.posts[-1]["side"], "sell" if direction > 0 else "buy")
                 self.assertEqual(Decimal(self.posts[-1]["qty"]), Decimal("1"))
-                self.assertNotIn(BTC, self.store.data["stop_cooldown"])
+                self.reopen_store()
+                self.assertEqual(self.store.data["stop_cooldown"][BTC], now + 21600)
                 self.store.data.pop("pending")
+                self.store.data["stop_cooldown"].pop(BTC)
+
+    def check_trailing_cooldown_reentry(self, direction, participation=False):
+        now = time.time()
+        self.qty = str(direction)
+        self.price = 103.0 if direction > 0 else 97.0
+        self.signal = m.Signal(direction, direction * 2, 0.02, direction * 0.011)
+        self.store.data["pos_meta"][BTC] = {
+            "dir": direction, "entry": 100.0, "best": 106.0 if direction > 0 else 94.0,
+        }
+        self.store.data["last_order"] = {BTC: now}
+        with patch.object(m.time, "time", return_value=now):
+            self.assertEqual(self.bot.run_step()["status"], "trail")
+        self.reopen_store()
+        self.assertEqual(self.store.data["stop_cooldown"][BTC], now + 21600)
+        self.assertIn("pending", self.store.data)
+        self.store.data.pop("pending")  # Mock a terminal full fill, not live execution.
+        self.qty = "0"
+        self.price = 100.0
+        if participation:
+            # Keep the normal target below the rebalance band to isolate sleeves.
+            self.signal = m.Signal(direction, direction * 2, 0.20, direction * 0.011)
+        self.store.save()
+        self.reopen_store()
+        for elapsed in [0, m.HOLD_SECONDS + 1, 7201, 21599]:
+            with self.subTest(elapsed=elapsed), patch.object(m.time, "time", return_value=now + elapsed):
+                self.assertEqual(self.bot.run_step()["status"], "hold")
+            self.assertEqual(len(self.posts), 1)
+            self.assertNotIn("pending", self.store.data)
+            self.assertNotIn(BTC, self.store.data["pos_meta"])
+            self.reopen_store()
+            self.assertEqual(self.store.data["stop_cooldown"][BTC], now + 21600)
+        with patch.object(m.time, "time", return_value=now + 21600):
+            self.assertEqual(self.bot.run_step()["status"], "participation" if participation else "trend")
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[-1]["symbol"], BTC)
+        self.assertEqual(self.posts[-1]["side"], "buy" if direction > 0 else "sell")
+
+    def test_trailing_cooldown_blocks_long_trend_reentry_until_expiry(self):
+        self.check_trailing_cooldown_reentry(1)
+
+    def test_trailing_cooldown_blocks_short_trend_reentry_until_expiry(self):
+        self.check_trailing_cooldown_reentry(-1)
+
+    def test_trailing_cooldown_blocks_long_participation_until_expiry(self):
+        self.check_trailing_cooldown_reentry(1, participation=True)
+
+    def test_trailing_cooldown_blocks_short_participation_until_expiry(self):
+        self.check_trailing_cooldown_reentry(-1, participation=True)
+
+    def test_trailing_cooldown_never_shortens_existing_deadline(self):
+        now = time.time()
+        self.qty = "1"
+        self.price = 103.0
+        self.signal = m.Signal(1, 2, 0.02, 0.011)
+        self.store.data["pos_meta"][BTC] = {"dir": 1, "entry": 100.0, "best": 106.0}
+        self.store.data["stop_cooldown"][BTC] = now + 43200
+        with patch.object(m.time, "time", return_value=now):
+            self.assertEqual(self.bot.run_step()["status"], "trail")
+        self.reopen_store()
+        self.assertEqual(self.store.data["stop_cooldown"][BTC], now + 43200)
 
     def test_trailing_requires_activation_and_distance(self):
         self.qty = "1"
@@ -579,6 +643,7 @@ class Execution(unittest.TestCase):
             self.assertFalse(self.posts)
 
     def test_trailing_thresholds_are_2_5x_activation_and_1x_distance_both_sides(self):
+        now = time.time()
         for direction in [1, -1]:
             for peak_gain, pullback, expected in [(0.0499, 0.0201, "hold"),
                                                    (0.0501, 0.0199, "hold"),
@@ -590,11 +655,13 @@ class Execution(unittest.TestCase):
                     self.store.data["pos_meta"][BTC] = {"dir": direction, "entry": 100.0, "best": best}
                     self.store.data["last_order"] = {BTC: time.time()}
                     self.price = best * (1 - direction * pullback)
-                    self.assertEqual(self.bot.run_step()["status"], expected)
+                    with patch.object(m.time, "time", return_value=now):
+                        self.assertEqual(self.bot.run_step()["status"], expected)
                     if expected == "trail":
                         self.assertEqual(self.posts[-1]["side"], "sell" if direction > 0 else "buy")
-                        self.assertNotIn(BTC, self.store.data["stop_cooldown"])
+                        self.assertEqual(self.store.data["stop_cooldown"][BTC], now + 21600)
                         self.store.data.pop("pending")
+                        self.store.data["stop_cooldown"].pop(BTC)
                         self.posts.clear()
                     else:
                         self.assertFalse(self.posts)

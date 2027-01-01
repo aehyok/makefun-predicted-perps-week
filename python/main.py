@@ -53,6 +53,7 @@ STOP_VOL_MULT = 2.50
 TRAIL_ACTIVATE_VOL = 2.50
 TRAIL_DIST_VOL = 1.00
 STOP_COOLDOWN_SECONDS = 7200
+TRAIL_COOLDOWN_SECONDS = 21600
 TERMINAL = {"filled", "cancelled", "canceled", "rejected", "expired"}
 
 
@@ -521,6 +522,7 @@ class Bot:
                     stop_cooldown[symbol] = now + STOP_COOLDOWN_SECONDS
                 elif peak_gain >= TRAIL_ACTIVATE_VOL * signal.daily_vol and pullback >= TRAIL_DIST_VOL * signal.daily_vol:
                     forced_close[symbol] = "trail"
+                    stop_cooldown[symbol] = max(stop_cooldown.get(symbol, 0.0), now + TRAIL_COOLDOWN_SECONDS)
         if pos_meta != old_meta or stop_cooldown != old_cooldown:
             self.store.save()
 

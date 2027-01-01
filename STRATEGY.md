@@ -1,4 +1,4 @@
-# Candle Guard v3
+# Candle Guard v3.1
 
 Paper crypto perpetuals only. The design prioritizes small, controlled exposure
 for the gamma-10 MPPM objective, not maximum raw returns. Returns are unproven.
@@ -36,7 +36,7 @@ backward compatibility with existing offline consumers.
 
 Each asset follows its own independent 4-day / 12-day EMA trend. There is no
 BTC-alt alignment gate on trend entries or participation sleeves. Persisted
-stop cooldowns and all execution, exposure and drawdown controls still apply.
+stop/trailing cooldowns and all execution, exposure and drawdown controls still apply.
 
 ## Sizing and risk
 
@@ -72,7 +72,7 @@ Persist pos_meta[symbol] = {dir, entry, best} and stop_cooldown[symbol] as a
 Unix timestamp in the existing atomic StateStore journal. Entry is the first
 observed fresh mid for a held direction, not the actual fill cost. Initialize
 entry/best on first observation or a direction change; remove metadata when
-flat. Existing journal metadata carries forward unchanged on upgrade from v2;
+flat. Existing journal metadata carries forward unchanged on upgrade from v2/v3;
 a holding without metadata starts tracking at its first observation.
 Update best with max(best, mid) for longs and min(best, mid) for shorts.
 
@@ -84,10 +84,21 @@ For direction d in {+1, -1}, compute:
 
 With a valid signal and daily_vol > 1e-8, force target zero if unreal <=
 -2.50 * daily_vol (purpose stop), and persist a two-hour entry cooldown from
-that observation. Otherwise force target zero if peak_gain >= 2.50 * daily_vol
-and pullback >= 1.00 * daily_vol (purpose trail). Trailing exits do not add a
-stop cooldown. New entries, including participation sleeves, are blocked while
-now < stop_cooldown[symbol]. Existing reductions are never blocked by it.
+that observation (`STOP_COOLDOWN_SECONDS = 7200`, unchanged). Otherwise force
+target zero if peak_gain >= 2.50 * daily_vol and pullback >= 1.00 * daily_vol
+(purpose trail). In v3.1, persist a six-hour re-entry cooldown:
+
+`stop_cooldown[symbol] = max(stop_cooldown.get(symbol, 0.0), now + TRAIL_COOLDOWN_SECONDS)`
+
+`TRAIL_COOLDOWN_SECONDS = 21600`. The deadline starts at the triggering
+observation, not confirmation of a completed fill; another trailing trigger
+can extend it, and an existing later deadline is never shortened by a trail.
+The existing StateStore save persists the change before order submission;
+there is no new journal field or migration. New entries, including
+participation sleeves, are blocked while now < stop_cooldown[symbol], and
+can resume at expiry if all other gates pass. Existing reductions are never
+blocked by it. All other constants, signal logic, sizing, caps, drawdown and
+StateStore persistence behavior remain unchanged from v3.
 
 Forced exits bypass both ordinary rebalance band and holding wait, and use
 purpose stop or trail (other risk trims use risk). They still respect order
@@ -114,7 +125,7 @@ race timestamps, not accepted-order responses. Aim for 12 versus the required
 allow a 1%-of-equity adjustment no more than once per two hours, at most 24
 participation submissions total. Prefer reducing a holding; otherwise use a
 small sleeve. Do not submit adjustments below 0.5% of equity or venue minima.
-New sleeves must obey persisted stop cooldowns, with no BTC alignment gate.
+New sleeves must obey persisted stop/trailing cooldowns, with no BTC alignment gate.
 The ordinary target can later unwind a neutral participation sleeve after the
 cooldown. At 12 fills no extra participation is initiated. A final neutral
 unwind is still allowed. Normal trend orders are not subject to this budget.
@@ -151,17 +162,62 @@ The sole root sandbox entrypoint, main.py, only copies PREDICTED.json.
 No authenticated trading, funded execution or profitability backtest is part
 of the build's validation.
 
-## Upgrade rationale and evidence scope
+## v3.1 upgrade rationale and out-of-sample evidence
 
-The supplied out-of-sample evaluation motivated replacing v2's 15-minute,
-16-hour momentum gates and tight stops with the slower EMA trend and wider
-volatility exits. The reported 180-day BTC/ETH/SOL evaluation gives v3
-+$11,460 PnL, +0.191 MPPM, 3.71% maximum drawdown and 304 orders at 1x fees,
-versus v2's +$739, -0.001 MPPM, 4.13% and 688 orders. It reports positive
-MPPM at 2x/3x fees, improvement on all seven pair subsets, three positive
-quarters out of four, and 29 positive rolling seven-day windows out of 54
-(versus 24 for v2). These are user-supplied research results, not independently
-reproduced by this build, not live execution evidence and not a guarantee of
-future returns. Unit tests check formulas and safety invariants;
-`python/offline_check.py` checks real public candles and hypothetical sizing,
-not PnL or MPPM.
+After a trailing profit exit, the lagged EMA96/EMA288 spread can remain beyond
++/-100 bps even after a 1.00x-daily-volatility pullback. v3 did not add a
+trailing-exit cooldown, leaving it able to re-enter a fading trend once the
+ordinary holding wait passed. v3.1 changes only this behavior: add a six-hour
+symbol re-entry cooldown on a trailing trigger, using the existing durable
+stop_cooldown map. The two-hour hard-stop cooldown is unchanged.
+
+The user-supplied evaluation uses strict chronological Train
+**2026-06-21..2026-10-26** (18 weekly windows) and untouched Holdout
+**2026-10-26..2026-12-26** (8 weekly windows). Comparisons below are v3 ->
+v3.1, including 1x/2x/3x fee stress, a three-day window offset, a one-hour
+signal delay and alternate assets HYPE/AVAX/LINK. Weekly-window and continuous
+metrics are distinct evaluations; reported W/L counts are preserved as supplied.
+
+### Train
+
+| Metric | v3 | v3.1 |
+| --- | ---: | ---: |
+| Weekly MPPM, 1x fees | -0.0134 | -0.0069 |
+| Weekly MPPM, 2x fees | -0.0256 | -0.0191 |
+| Continuous MPPM, 1x fees | -0.0930 | -0.0790 |
+| Continuous MPPM, 2x fees | -0.0847 | -0.0839 |
+| Continuous MPPM, 3x fees | -0.0936 | -0.0824 |
+| Fold 1 MPPM | -0.0869 | -0.0720 |
+| Fold 2 MPPM | -0.1045 | -0.0858 |
+| Worst weekly drawdown | 2.42% | 2.42% |
+
+### Untouched Holdout
+
+| Metric | v3 | v3.1 | Reported change / W/L |
+| --- | ---: | ---: | --- |
+| Weekly MPPM, 1x fees | +0.6726 | +0.6992 | +0.0266; 4/2 |
+| Weekly MPPM, 2x fees | +0.6580 | +0.6850 | +0.0270; 4/2 |
+| Weekly MPPM, 3x fees | +0.6436 | +0.6707 | +0.0271; 4/2 |
+| Worst weekly drawdown, 1x fees | 2.85% | 2.65% | |
+| Worst weekly PnL, 1x fees | -$132.45 | -$19.33 | |
+| Continuous MPPM, 1x fees | +0.4529 | +0.5749 | |
+| Continuous drawdown, 1x fees | 3.12% | 3.10% | |
+| Continuous orders, 1x fees | 132 | 95 | |
+| Continuous MPPM, 2x fees | +0.3824 | +0.5622 | |
+| Continuous MPPM, 3x fees | +0.4372 | +0.5495 | |
+| Weekly MPPM, Offset3d | +0.5489 | +0.5644 | W/L 4/2 |
+| Weekly MPPM, Delay1h | +0.6479 | +0.6726 | W/L 5/1 |
+| Weekly MPPM, AltAssets (HYPE/AVAX/LINK) | +0.0798 | +0.0862 | W/L 3/1 |
+
+Every listed Train, Holdout and stress suite improves aggregate MPPM, not
+every individual week. Train MPPM remains negative; worst weekly Train
+drawdown is unchanged. These are user-supplied research results, not
+independently reproduced by this build, not live execution evidence and not
+a guarantee of future returns.
+
+Unit tests check formulas, unchanged risk limits, persisted six-hour trailing
+cooldowns across restarts, long/short trend and participation re-entry blocked
+before expiry and allowed at expiry, preservation of longer deadlines, and
+the existing two-hour hard-stop behavior. `python/offline_check.py` checks
+real public candles and hypothetical sizing, not PnL or MPPM. No authenticated
+trading or live-bot lifecycle change is needed for these checks.
